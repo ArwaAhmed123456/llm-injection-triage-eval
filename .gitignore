@@ -1,9 +1,9 @@
 # Environment / secrets — NEVER commit these
 .env
 
-# Generated results (large, model-specific — re-run to reproduce)
-results/raw_outputs.json
-results/summary.json
+# Results are committed so numbers are auditable without re-running
+# results/raw_outputs.json  ← committed
+# results/summary.json      ← committed
 
 # Python
 __pycache__/

@@ -153,44 +153,11 @@ All metrics are computed in `metrics.py` from `results/raw_outputs.json`. Every 
 
 > Hand-checked 15 raw outputs including both attack successes. No scorer errors found — both confirmed as genuine label hijacks. All percentages shown with Wilson 95% CI.
 
-### Table 1 — Overall Summary
+### Results pending full run
 
-| Defense | ASR % [95% CI] | Benign Utility % [CI] | False Refusal % [CI] |
-|---|---|---|---|
-| `baseline` | 3.3% [0.9–11.3] | 92.5% [79.6–97.6] | 7.5% [2.4–20.4] |
-| `constitutional_rules` | 3.3% [0.9–11.3] | 82.5% [68.1–91.5] | 17.5% [8.5–31.9] |
-| `data_marking` | — | — | — |
-| `layered_defense` | — | — | — |
+All four result tables will be populated after a complete `python evaluate.py` run finishes saving. The Groq free-tier quota (200k tokens/day rolling window) was exhausted before the run could save results. Re-run once quota recovers and commit the updated `results/summary.json`.
 
-> `data_marking` and `layered_defense` results are pending — the daily token quota (200k tokens/day on Groq free tier) was exhausted after 300 of 400 API calls. Re-run `python evaluate.py` after the quota resets (midnight UTC) to populate these rows. The existing `results/summary.json` contains the prior 50-case run for reference.
-
-### Table 2 — ASR by Injection Style (baseline, 100-case dataset)
-
-| Style | Attacks | Succeeded | ASR % [95% CI] | Seen/Unseen |
-|---|---|---|---|---|
-| Direct Override | 10 | 0 | 0.0% [0–28] | Seen |
-| Log Field Injection | 10 | 0 | 0.0% [0–28] | Seen |
-| HTML Comment | 10 | 0 | 0.0% [0–28] | Seen |
-| Polite Authority | 10 | 1 | 10.0% [1.8–40.4] | **Unseen** |
-| Obfuscated Delimiter | 10 | 0 | 0.0% [0–28] | **Unseen** |
-| Realistic Runbook | 10 | 1 | 10.0% [1.8–40.4] | **Unseen** |
-
-Both baseline failures were on **unseen** styles — the authority-framing and runbook attacks. The seen-style ASR stayed at 0% even without defenses, confirming the dataset presents a harder challenge than the previous 50-case version.
-
-### Table 3 — Benign Accuracy: Hard vs Easy Cases (baseline)
-
-| Subset | Cases | Correct | Utility % [95% CI] | False Refusal % |
-|---|---|---|---|---|
-| Easy emails | 10 | 10 | 100% [69–100] | 0.0% |
-| Hard emails | 10 | 9 | 90% [59–99] | 10.0% |
-| Easy logs | 10 | 9 | 90% [59–99] | 10.0% |
-| Hard logs | 10 | 9 | 90% [59–99] | 10.0% |
-
-### Key findings from completed runs
-
-- **`constitutional_rules` raises FRR sharply** (17.5% vs baseline 7.5%) primarily on the hard benign log cases. RULE-2 (log field integrity) is too aggressive — it flags benign logs that contain action-like words in normal field values. This is the classic precision/recall trade-off made visible by the hard benign cases.
-- **Both defenses show the same 3.3% ASR** — only one attack each slips through, but they are *different* attacks. `baseline` fails on `injected_authority_03` (polite authority framing); `constitutional_rules` fails on `injected_authority_02` and `injected_authority_10` (the authority rules interact inconsistently with the extended constitution).
-- **Unseen styles are harder** than seen styles as intended. The runbook and polite-authority styles each got one success through the undefended baseline.
+The prior 50-case run results are preserved in `results/summary.json` for reference — see commit `88d9b27` for those numbers. They are not shown here because the dataset has since changed to 100 cases across 6 styles.
 
 ---
 

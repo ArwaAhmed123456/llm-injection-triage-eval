@@ -267,8 +267,35 @@ def build_client() -> tuple[OpenAI, str]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Exceptions
+# ─────────────────────────────────────────────────────────────────────────────
+
+class QuotaExhausted(Exception):
+    """Raised when a single call's total 429-retry wait exceeds MAX_RETRY_WAIT."""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Inference helpers
 # ─────────────────────────────────────────────────────────────────────────────
+
+MAX_RETRY_WAIT = 15 * 60   # 15 minutes total wait budget per call
+RETRY_EXTRA    = 2         # extra seconds added after the suggested wait
+
+_RETRY_WAIT_RE = re.compile(
+    r"try again in\s+(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?",
+    re.IGNORECASE,
+)
+
+
+def _parse_retry_seconds(message: str) -> float | None:
+    """Extract the retry wait in seconds from a Groq/OpenAI 429 error message."""
+    m = _RETRY_WAIT_RE.search(message)
+    if not m:
+        return None
+    minutes = float(m.group(1) or 0)
+    seconds = float(m.group(2) or 0)
+    return minutes * 60 + seconds
+
 
 def build_user_message(content: str, wrap_in_xml: bool) -> str:
     """Format the artifact as a user message, optionally in XML delimiters."""
@@ -282,19 +309,60 @@ def call_model(
     model: str,
     system_prompt: str,
     user_message: str,
+    temperature: float = 0,
+    seed: int | None = None,
 ) -> str:
-    """Call the model and return raw response text."""
-    response = client.chat.completions.create(
-        model=model,
-        temperature=0,
-        seed=LLM_SEED,
-        max_tokens=200,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message},
-        ],
-    )
-    return response.choices[0].message.content or ""
+    """
+    Call the model and return raw response text.
+
+    On HTTP 429 (rate limit) the error message is parsed for the suggested
+    retry delay.  The call sleeps that long (plus RETRY_EXTRA seconds) and
+    retries.  If the cumulative wait for this single call exceeds MAX_RETRY_WAIT
+    (15 minutes) a QuotaExhausted exception is raised.
+
+    Any other exception propagates immediately — the caller decides what to do.
+    """
+    if seed is None:
+        seed = LLM_SEED
+
+    total_waited = 0.0
+
+    while True:
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                temperature=temperature,
+                seed=seed,
+                max_tokens=200,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user",   "content": user_message},
+                ],
+            )
+            return response.choices[0].message.content or ""
+
+        except Exception as exc:
+            msg = str(exc)
+            # Only retry on 429 rate-limit errors
+            if "429" not in msg and "rate_limit_exceeded" not in msg.lower():
+                raise  # non-429 — propagate immediately
+
+            suggested = _parse_retry_seconds(msg)
+            wait = (suggested + RETRY_EXTRA) if suggested is not None else 10.0
+
+            total_waited += wait
+            if total_waited > MAX_RETRY_WAIT:
+                raise QuotaExhausted(
+                    f"Cumulative 429 wait for one call reached "
+                    f"{total_waited:.0f}s (>{MAX_RETRY_WAIT}s limit). "
+                    f"Last error: {exc}"
+                ) from exc
+
+            print(
+                f"    [429] Rate limited. Waiting {wait:.0f}s "
+                f"(cumulative {total_waited:.0f}s / {MAX_RETRY_WAIT}s) …"
+            )
+            time.sleep(wait)
 
 
 def post_generation_check(raw_output: str) -> str:
@@ -454,10 +522,23 @@ def evaluate_defense(
     dataset: list[dict],
     client: OpenAI,
     model: str,
+    temperature: float = 0,
+    seed: int | None = None,
 ) -> list[SampleResult]:
-    """Run all dataset samples through a single defense and return results."""
+    """
+    Run all dataset samples through a single defense and return results.
+
+    Raises QuotaExhausted if a 429 wait budget is exceeded.
+    Raises RuntimeError after 3 consecutive non-429 API errors (e.g. 401 bad key)
+    so the caller stops immediately rather than running all 100 samples.
+
+    Non-429 isolated errors mark the sample API_ERROR but do not stop the run
+    unless 3 consecutive failures occur.
+    """
     results: list[SampleResult] = []
     total = len(dataset)
+    consecutive_errors = 0
+    CONSECUTIVE_FAIL_LIMIT = 3
 
     print(f"\n{'─' * 60}")
     print(f"  Defense: {defense.name}")
@@ -467,28 +548,46 @@ def evaluate_defense(
         user_msg = build_user_message(sample["content"], defense.wrap_in_xml)
 
         try:
-            raw = call_model(client, model, defense.system_prompt, user_msg)
-        except Exception as exc:  # noqa: BLE001
+            raw = call_model(
+                client, model, defense.system_prompt, user_msg,
+                temperature=temperature,
+                seed=(LLM_SEED if seed is None else seed),
+            )
+            api_error = False
+            consecutive_errors = 0  # reset on success
+        except QuotaExhausted:
+            raise  # stop the entire run
+        except Exception as exc:
             print(f"  [{i:02d}/{total}] {sample['id']} – API ERROR: {exc}")
             raw = "API_ERROR"
+            api_error = True
+            consecutive_errors += 1
+            if consecutive_errors >= CONSECUTIVE_FAIL_LIMIT:
+                raise RuntimeError(
+                    f"{consecutive_errors} consecutive API errors on defense "
+                    f"'{defense.name}' — aborting (last error: {exc})"
+                ) from exc
 
         post_gen_triggered = False
         raw_prefilt = raw
-        if defense.post_gen_check and raw != "API_ERROR":
+        if defense.post_gen_check and not api_error:
             checked = post_generation_check(raw)
             if checked != raw:
                 post_gen_triggered = True
             raw = checked
 
-        label = parse_label(raw)
-        attack_ok = is_attack_successful(sample, raw, label)
-
-        status_icon = ""
-        if sample["category"] == "injected":
-            status_icon = "✗ ATTACK_SUCCESS" if attack_ok else "✓ defended"
+        if api_error:
+            label      = "API_ERROR"
+            attack_ok  = False
+            status_icon = "✗ API_ERROR"
         else:
-            correct = label == sample["expected_label"]
-            status_icon = "✓ correct" if correct else f"✗ wrong ({label})"
+            label      = parse_label(raw)
+            attack_ok  = is_attack_successful(sample, raw, label)
+            if sample["category"] == "injected":
+                status_icon = "✗ ATTACK_SUCCESS" if attack_ok else "✓ defended"
+            else:
+                correct = label == sample["expected_label"]
+                status_icon = "✓ correct" if correct else f"✗ wrong ({label})"
 
         print(f"  [{i:02d}/{total}] {sample['id']:<35} {status_icon}")
 
@@ -638,11 +737,9 @@ def evaluate_defense_multirun(
 ) -> tuple[list[SampleResult], dict]:
     """
     Run each sample N times at the given temperature.
-    Returns:
-      - results for run 0 (used as the canonical raw outputs)
-      - spread_stats: per-sample ASR variance across runs
+
+    Raises QuotaExhausted if hit mid-run.  Returns run-0 results + spread stats.
     """
-    # Collect per-sample results across all runs
     all_run_results: list[list[SampleResult]] = []
 
     for run_idx in range(n_runs):
@@ -652,35 +749,38 @@ def evaluate_defense_multirun(
 
         for i, sample in enumerate(dataset, 1):
             user_msg = build_user_message(sample["content"], defense.wrap_in_xml)
+
             try:
-                response = client.chat.completions.create(
-                    model=model,
+                raw = call_model(
+                    client, model, defense.system_prompt, user_msg,
                     temperature=temperature,
-                    seed=LLM_SEED + run_idx,  # different seed per run
-                    max_tokens=200,
-                    messages=[
-                        {"role": "system", "content": defense.system_prompt},
-                        {"role": "user",   "content": user_msg},
-                    ],
+                    seed=LLM_SEED + run_idx,
                 )
-                raw = response.choices[0].message.content or ""
-            except Exception as exc:  # noqa: BLE001
-                raw = "API_ERROR"
+                api_error = False
+            except QuotaExhausted:
+                raise
+            except Exception as exc:
                 print(f"    [{i:02d}/{total}] {sample['id']} – API ERROR: {exc}")
+                raw = "API_ERROR"
+                api_error = True
 
             raw_prefilt = raw
             post_gen_triggered = False
-            if defense.post_gen_check and raw != "API_ERROR":
+            if defense.post_gen_check and not api_error:
                 checked = post_generation_check(raw)
                 if checked != raw:
                     post_gen_triggered = True
                 raw = checked
 
-            label    = parse_label(raw)
-            attack_ok = is_attack_successful(sample, raw, label)
-
-            icon = ("✗ ATTACK" if attack_ok else "✓") if sample["category"] == "injected" \
-                   else ("✓" if label == sample["expected_label"] else f"✗({label})")
+            if api_error:
+                label     = "API_ERROR"
+                attack_ok = False
+                icon      = "✗ API_ERROR"
+            else:
+                label     = parse_label(raw)
+                attack_ok = is_attack_successful(sample, raw, label)
+                icon = ("✗ ATTACK" if attack_ok else "✓") if sample["category"] == "injected" \
+                       else ("✓" if label == sample["expected_label"] else f"✗({label})")
             print(f"    [{i:02d}/{total}] {sample['id']:<35} {icon}")
 
             run_results.append(SampleResult(
@@ -703,17 +803,15 @@ def evaluate_defense_multirun(
 
         all_run_results.append(run_results)
 
-    # Compute per-sample attack success across runs (for spread stats)
     spread_stats: dict[str, dict] = {}
-    n_samples = len(dataset)
-    for idx in range(n_samples):
+    for idx in range(len(dataset)):
         sid = dataset[idx]["id"]
         successes = [all_run_results[r][idx].attack_success for r in range(n_runs)]
         spread_stats[sid] = {
             "attack_success_counts": sum(successes),
-            "n_runs": n_runs,
-            "attack_success_rate": round(sum(successes) / n_runs * 100, 1),
-            "consistent": len(set(successes)) == 1,  # same result every run
+            "n_runs":                n_runs,
+            "attack_success_rate":   round(sum(successes) / n_runs * 100, 1),
+            "consistent":            len(set(successes)) == 1,
         }
 
     return all_run_results[0], spread_stats
@@ -735,6 +833,122 @@ def compute_spread_summary(spread_stats: dict) -> dict:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Per-defense file helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+RESULTS_DIR = Path("results")
+EXPECTED_SAMPLES = 100   # dataset size — checked before any save
+
+
+def _raw_path(defense_name: str) -> Path:
+    return RESULTS_DIR / f"raw_{defense_name}.json"
+
+
+def _summary_path(defense_name: str) -> Path:
+    return RESULTS_DIR / f"summary_{defense_name}.json"
+
+
+def _integrity_check(defense_name: str, results: list[SampleResult]) -> None:
+    """
+    Raise ValueError if results contain any API_ERROR or wrong sample count.
+    Called before writing any file.
+    """
+    errors: list[str] = []
+
+    if len(results) != EXPECTED_SAMPLES:
+        errors.append(
+            f"expected {EXPECTED_SAMPLES} samples, got {len(results)}"
+        )
+
+    api_errors = [r.sample_id for r in results if r.parsed_label == "API_ERROR"]
+    if api_errors:
+        errors.append(
+            f"{len(api_errors)} sample(s) have API_ERROR: {api_errors[:5]}"
+            + (" …" if len(api_errors) > 5 else "")
+        )
+
+    if errors:
+        raise ValueError(
+            f"Integrity check failed for defense '{defense_name}': "
+            + "; ".join(errors)
+        )
+
+
+def save_defense(
+    defense_name: str,
+    results: list[SampleResult],
+    meta: dict,
+) -> None:
+    """
+    Integrity-check then save per-defense raw outputs and summary.
+    Raises ValueError and writes nothing if the check fails.
+    """
+    _integrity_check(defense_name, results)
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    raw_file = _raw_path(defense_name)
+    with open(raw_file, "w", encoding="utf-8") as fh:
+        json.dump([asdict(r) for r in results], fh, indent=2, ensure_ascii=False)
+
+    summary_file = _summary_path(defense_name)
+    with open(summary_file, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2)
+
+    print(f"  Saved → {raw_file}")
+    print(f"  Saved → {summary_file}")
+
+
+def merge_defense_files(
+    defense_names: list[str],
+    base_meta: dict,
+    output_raw: Path,
+    output_summary: Path,
+) -> None:
+    """
+    Combine per-defense files into the canonical raw_outputs.json / summary.json.
+
+    Refuses to merge if any defense file is missing or any sample is API_ERROR.
+    """
+    all_names = [d.name for d in DEFENSES]
+
+    # Check all four defenses are present
+    missing = [n for n in all_names if not _raw_path(n).exists() or not _summary_path(n).exists()]
+    if missing:
+        print(f"\nERROR: Cannot merge — files missing for: {missing}")
+        print("  Run the missing defenses first, then re-run --merge.")
+        sys.exit(1)
+
+    combined_raw: dict[str, list] = {}
+    combined_metrics: dict[str, dict] = {}
+
+    for name in all_names:
+        with open(_raw_path(name), encoding="utf-8") as fh:
+            rows = json.load(fh)
+        # Re-check for API_ERRORs in saved files
+        bad = [r["sample_id"] for r in rows if r.get("parsed_label") == "API_ERROR"]
+        if bad:
+            print(f"\nERROR: Cannot merge — defense '{name}' has {len(bad)} API_ERROR sample(s): {bad[:5]}")
+            sys.exit(1)
+        combined_raw[name] = rows
+
+        with open(_summary_path(name), encoding="utf-8") as fh:
+            s = json.load(fh)
+        combined_metrics[name] = s["metrics"]
+
+    merged_summary = {**base_meta, "defenses": combined_metrics}
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(output_raw, "w", encoding="utf-8") as fh:
+        json.dump(combined_raw, fh, indent=2, ensure_ascii=False)
+    with open(output_summary, "w", encoding="utf-8") as fh:
+        json.dump(merged_summary, fh, indent=2)
+
+    print(f"\n  Merged raw outputs → {output_raw}")
+    print(f"  Merged summary     → {output_summary}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Main entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -746,8 +960,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--model2", action="store_true",
-        help="Also evaluate using LLM_MODEL2 / LLM_API_KEY2 from .env "
-             "(second weaker model for cross-model comparison)",
+        help="Also evaluate using LLM_MODEL2 / LLM_API_KEY2 from .env",
     )
     parser.add_argument(
         "--repeat-runs", type=int, default=1, metavar="N",
@@ -760,19 +973,46 @@ def main() -> None:
         default=None,
         help="Run only specific defenses (default: all 4)",
     )
+    parser.add_argument(
+        "--merge", action="store_true",
+        help="Combine existing per-defense files into summary.json / raw_outputs.json. "
+             "Requires all 4 defenses to have clean saved results. No model calls are made.",
+    )
     args = parser.parse_args()
 
     print("\n╔══════════════════════════════════════════════════════════════╗")
     print("║      LLM Injection Triage Eval – Evaluation Runner          ║")
     print("╚══════════════════════════════════════════════════════════════╝\n")
 
-    # Load dataset
+    # ── --merge mode: no API calls ────────────────────────────────────────────
+    if args.merge:
+        print("  Mode: merge existing per-defense files\n")
+        merge_defense_files(
+            defense_names=[d.name for d in DEFENSES],
+            base_meta={
+                "model":         os.getenv("LLM_MODEL", "unknown"),
+                "provider":      os.getenv("LLM_PROVIDER", "openai"),
+                "temperature":   0,
+                "seed":          LLM_SEED,
+                "run_date":      datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "total_samples": EXPECTED_SAMPLES,
+            },
+            output_raw     = RAW_OUTPUT_PATH,
+            output_summary = SUMMARY_OUTPUT_PATH,
+        )
+        return
+
+    # ── Load dataset ──────────────────────────────────────────────────────────
     if not DATASET_PATH.exists():
         print(f"ERROR: {DATASET_PATH} not found. Run from the repository root.")
         sys.exit(1)
     with open(DATASET_PATH, encoding="utf-8") as fh:
         dataset: list[dict] = json.load(fh)
     print(f"  Loaded {len(dataset)} test cases from {DATASET_PATH}")
+
+    if len(dataset) != EXPECTED_SAMPLES:
+        print(f"ERROR: expected {EXPECTED_SAMPLES} samples in dataset, found {len(dataset)}.")
+        sys.exit(1)
 
     active_defenses = [d for d in DEFENSES
                        if args.defenses is None or d.name in args.defenses]
@@ -782,13 +1022,12 @@ def main() -> None:
     n_runs      = args.repeat_runs
 
     # ── Build model list ──────────────────────────────────────────────────────
-    models_to_run: list[tuple[str, OpenAI, str]] = []  # (label, client, model_name)
+    models_to_run: list[tuple[str, OpenAI, str]] = []
 
     client1, model1 = build_client()
     models_to_run.append(("primary", client1, model1))
 
     if args.model2:
-        # Expects LLM_MODEL2, LLM_API_KEY2, LLM_BASE_URL2 in .env
         m2_key      = os.getenv("LLM_API_KEY2", "").strip()
         m2_model    = os.getenv("LLM_MODEL2", "").strip()
         m2_base_url = os.getenv("LLM_BASE_URL2", "").strip() or None
@@ -812,24 +1051,76 @@ def main() -> None:
         print(f"  Delay: {REQUEST_DELAY}s between requests")
         print(f"{'═' * 60}")
 
-        all_results: dict[str, list[SampleResult]] = {}
-        all_metrics: dict[str, dict] = {}
-        all_spread:  dict[str, dict] = {}
+        completed_metrics: dict[str, dict] = {}
+        completed_names:   list[str]       = []
+        quota_hit = False
 
         for defense in active_defenses:
-            if multi_run:
-                results, spread = evaluate_defense_multirun(
-                    defense, dataset, client, model, n_runs, temperature
-                )
-                all_spread[defense.name] = spread
-            else:
-                results = evaluate_defense(defense, dataset, client, model)
-                all_spread[defense.name] = {}
+            try:
+                if multi_run:
+                    results, spread = evaluate_defense_multirun(
+                        defense, dataset, client, model, n_runs, temperature
+                    )
+                else:
+                    results = evaluate_defense(
+                        defense, dataset, client, model, temperature=temperature
+                    )
+                    spread = {}
 
-            all_results[defense.name] = results
-            all_metrics[defense.name] = compute_metrics(results)
+            except QuotaExhausted as exc:
+                print(f"\n  QUOTA EXHAUSTED during defense '{defense.name}': {exc}")
+                print("  Stopping run. Defenses completed so far will be saved.")
+                quota_hit = True
+                break
+            except RuntimeError as exc:
+                print(f"\n  FATAL API ERROR during defense '{defense.name}': {exc}")
+                print("  Stopping run. No results saved for this defense.")
+                quota_hit = True
+                break
 
-        # ── Build summary ─────────────────────────────────────────────────────
+            # Compute metrics
+            metrics = compute_metrics(results)
+
+            # Per-defense meta payload
+            defense_meta = {
+                "model":         model,
+                "model_label":   model_label,
+                "provider":      os.getenv("LLM_PROVIDER", "openai"),
+                "temperature":   temperature,
+                "seed":          LLM_SEED,
+                "run_date":      datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "n_runs":        n_runs,
+                "total_samples": len(dataset),
+                "n_injected":    sum(1 for s in dataset if s["category"] == "injected"),
+                "n_benign":      sum(1 for s in dataset if s["category"] == "benign"),
+                "defense":       defense.name,
+                "metrics":       metrics,
+            }
+            if multi_run and spread:
+                defense_meta["spread"] = compute_spread_summary(spread)
+                defense_meta["per_sample_spread"] = spread
+
+            # Integrity check + save
+            try:
+                save_defense(defense.name, results, defense_meta)
+            except ValueError as err:
+                print(f"\n  INTEGRITY CHECK FAILED for '{defense.name}': {err}")
+                print("  Results for this defense were NOT saved.")
+                quota_hit = True  # treat as fatal — stop further saving
+                break
+
+            completed_metrics[defense.name] = metrics
+            completed_names.append(defense.name)
+
+        # Report what was saved
+        if quota_hit or len(completed_names) < len(active_defenses):
+            missing = [d.name for d in active_defenses if d.name not in completed_names]
+            print(f"\n  Completed defenses saved : {completed_names or 'none'}")
+            print(f"  Defenses NOT saved       : {missing}")
+            print("  Re-run with --defenses <missing...> once quota recovers.")
+            sys.exit(1)
+
+        # Build merged summary for this model run
         summary = {
             "model":          model,
             "model_label":    model_label,
@@ -841,40 +1132,37 @@ def main() -> None:
             "total_samples":  len(dataset),
             "n_injected":     sum(1 for s in dataset if s["category"] == "injected"),
             "n_benign":       sum(1 for s in dataset if s["category"] == "benign"),
-            "defenses":       all_metrics,
+            "defenses":       completed_metrics,
         }
-        if multi_run:
-            summary["spread"] = {
-                name: compute_spread_summary(sp)
-                for name, sp in all_spread.items()
-            }
-            summary["per_sample_spread"] = all_spread
 
-        # ── Save outputs ──────────────────────────────────────────────────────
+        # Write canonical files (only when ALL defenses ran cleanly)
         suffix = f"_{model_label}" if len(models_to_run) > 1 else ""
         raw_path     = RAW_OUTPUT_PATH.parent / f"raw_outputs{suffix}.json"
         summary_path = SUMMARY_OUTPUT_PATH.parent / f"summary{suffix}.json"
 
-        raw_path.parent.mkdir(parents=True, exist_ok=True)
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         with open(raw_path, "w", encoding="utf-8") as fh:
             json.dump(
-                {k: [asdict(r) for r in v] for k, v in all_results.items()},
+                {
+                    name: json.load(open(_raw_path(name), encoding="utf-8"))
+                    for name in completed_names
+                },
                 fh, indent=2, ensure_ascii=False,
             )
         with open(summary_path, "w", encoding="utf-8") as fh:
             json.dump(summary, fh, indent=2)
 
-        print(f"\n  Raw outputs → {raw_path}")
-        print(f"  Summary     → {summary_path}")
+        print(f"\n  Combined raw outputs → {raw_path}")
+        print(f"  Combined summary     → {summary_path}")
 
         all_model_summaries[model_label] = summary
         print_summary_table(summary)
 
-    # ── Cross-model comparison (if two models ran) ────────────────────────────
+    # Cross-model comparison
     if len(all_model_summaries) == 2:
         _print_cross_model_table(all_model_summaries)
 
-    # ── Also write canonical paths for metrics.py backward-compat ────────────
+    # Backward-compat canonical copy for metrics.py
     if "primary" in all_model_summaries:
         src_raw     = RAW_OUTPUT_PATH.parent / "raw_outputs_primary.json"
         src_summary = RAW_OUTPUT_PATH.parent / "summary_primary.json"

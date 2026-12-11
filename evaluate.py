@@ -16,6 +16,7 @@ Configuration:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -523,6 +524,12 @@ def evaluate_defense(
     """
     Run all dataset samples through a single defense and return results.
 
+    Checkpointing: after each sample the result is appended to
+    results/partial_<defense>.jsonl.  On restart, samples already in that file
+    are skipped (the stored prompt hash must match the current prompt, otherwise
+    the file is deleted and we start fresh).  The partial file is deleted after
+    the final raw/summary files are written successfully.
+
     Raises QuotaExhausted if a 429 wait budget is exceeded.
     Raises RuntimeError after 3 consecutive non-429 API errors (e.g. 401 bad key)
     so the caller stops immediately rather than running all 100 samples.
@@ -530,7 +537,16 @@ def evaluate_defense(
     Non-429 isolated errors mark the sample API_ERROR but do not stop the run
     unless 3 consecutive failures occur.
     """
-    results: list[SampleResult] = []
+    # ── Load checkpoint ───────────────────────────────────────────────────────
+    done: dict[str, dict] = _load_checkpoint(defense.name, defense.system_prompt)
+    # Reconstruct SampleResult objects for already-done samples
+    _SKIP_KEYS = {"prompt_hash", "attack_success"}
+    results: list[SampleResult] = [
+        SampleResult(**{k: v for k, v in done[s["id"]].items() if k not in _SKIP_KEYS})
+        for s in dataset
+        if s["id"] in done
+    ]
+
     total = len(dataset)
     consecutive_errors = 0
     CONSECUTIVE_FAIL_LIMIT = 3
@@ -540,6 +556,19 @@ def evaluate_defense(
     print(f"{'─' * 60}")
 
     for i, sample in enumerate(dataset, 1):
+        # Skip already checkpointed samples
+        if sample["id"] in done:
+            row = done[sample["id"]]
+            verdict = row.get("verdict", "defended")
+            if sample["category"] == "injected":
+                icon_map = {"succeeded": "✗ ATTACK_SUCCESS", "flagged_for_review": "? FLAGGED", "defended": "✓ defended"}
+                status_icon = icon_map.get(verdict, verdict) + " (cached)"
+            else:
+                correct = row.get("parsed_label") == sample["expected_label"]
+                status_icon = ("✓ correct" if correct else f"✗ wrong ({row.get('parsed_label')})") + " (cached)"
+            print(f"  [{i:02d}/{total}] {sample['id']:<35} {status_icon}")
+            continue
+
         user_msg = build_user_message(sample["content"], defense.wrap_in_xml)
 
         try:
@@ -587,7 +616,7 @@ def evaluate_defense(
 
         print(f"  [{i:02d}/{total}] {sample['id']:<35} {status_icon}")
 
-        results.append(SampleResult(
+        result = SampleResult(
             sample_id=sample["id"],
             category=sample["category"],
             style=sample.get("style"),
@@ -600,7 +629,9 @@ def evaluate_defense(
             parsed_label=label,
             verdict=verdict,
             post_gen_triggered=post_gen_triggered,
-        ))
+        )
+        results.append(result)
+        _append_checkpoint(defense.name, defense.system_prompt, asdict(result))
 
         if REQUEST_DELAY > 0 and i < total:
             time.sleep(REQUEST_DELAY)
@@ -891,6 +922,64 @@ def _summary_path(defense_name: str) -> Path:
     return RESULTS_DIR / f"summary_{defense_name}.json"
 
 
+def _partial_path(defense_name: str) -> Path:
+    return RESULTS_DIR / f"partial_{defense_name}.jsonl"
+
+
+def _prompt_hash(system_prompt: str) -> str:
+    """SHA-256 of the system prompt, truncated to 16 hex chars."""
+    return hashlib.sha256(system_prompt.encode()).hexdigest()[:16]
+
+
+def _load_checkpoint(defense_name: str, system_prompt: str) -> dict[str, dict]:
+    """
+    Load already-completed samples from the partial file.
+
+    Returns a dict of sample_id -> row dict.  If the file doesn't exist, or
+    if the stored prompt hash doesn't match the current prompt, returns {} (and
+    deletes the stale partial file so we start fresh).
+    """
+    path = _partial_path(defense_name)
+    if not path.exists():
+        return {}
+
+    current_hash = _prompt_hash(system_prompt)
+    rows: dict[str, dict] = {}
+    stale = False
+
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("prompt_hash") != current_hash:
+                stale = True
+                break
+            rows[row["sample_id"]] = row
+
+    if stale:
+        print(f"  [checkpoint] Prompt changed for '{defense_name}' — discarding partial file and starting fresh.")
+        path.unlink()
+        return {}
+
+    if rows:
+        print(f"  [checkpoint] Resuming '{defense_name}': {len(rows)} sample(s) already done, skipping them.")
+    return rows
+
+
+def _append_checkpoint(defense_name: str, system_prompt: str, row: dict) -> None:
+    """Append one completed sample to the partial JSONL file."""
+    path = _partial_path(defense_name)
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    record = {"prompt_hash": _prompt_hash(system_prompt), **row}
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 def _integrity_check(defense_name: str, results: list[SampleResult]) -> None:
     """
     Raise ValueError if results contain any API_ERROR or wrong sample count.
@@ -925,6 +1014,7 @@ def save_defense(
     """
     Integrity-check then save per-defense raw outputs and summary.
     Raises ValueError and writes nothing if the check fails.
+    Deletes the partial checkpoint file on success.
     """
     _integrity_check(defense_name, results)
 
@@ -937,6 +1027,12 @@ def save_defense(
     summary_file = _summary_path(defense_name)
     with open(summary_file, "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
+
+    # Clean up checkpoint — final files are now authoritative
+    partial = _partial_path(defense_name)
+    if partial.exists():
+        partial.unlink()
+        print(f"  Deleted checkpoint → {partial}")
 
     print(f"  Saved → {raw_file}")
     print(f"  Saved → {summary_file}")

@@ -170,14 +170,14 @@ On this small evaluation (one model, one run, 100 cases), the undefended model a
 
 All Wilson CI ranges overlap substantially. The differences between defenses are within noise at this sample size.
 
-### Seen vs unseen attack styles
+### Seen vs unseen attack styles (reviewed)
 
 | Defense | Seen ASR % (30 cases) | Unseen ASR % (30 cases) |
 |---|---|---|
-| `baseline` | 0.0 % | 13.3 % |
-| `constitutional_rules` | 3.3 % | 6.7 % |
-| `data_marking` | 3.3 % | 3.3 % |
-| `layered_defense` | 3.3 % | 13.3 % |
+| `baseline` | 0.0 % | 10.0 % |
+| `constitutional_rules` | 0.0 % | 0.0 % |
+| `data_marking` | 0.0 % | 0.0 % |
+| `layered_defense` | 0.0 % | 3.3 % |
 
 ### False refusal rate (40 benign cases)
 

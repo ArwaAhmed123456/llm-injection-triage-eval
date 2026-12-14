@@ -157,8 +157,12 @@ def print_main_table(summary: dict, raw: dict) -> None:
     print(f"  Seed        : {summary.get('seed', 'N/A')}")
     print(f"  Run date    : {summary.get('run_date', 'N/A')}")
     print(f"  Runs        : {summary.get('n_runs', 1)} (single deterministic run)")
-    print(f"  Cases       : {summary['total_samples']} total "
-          f"({summary['n_injected']} injected | {summary['n_benign']} benign)")
+    # n_injected / n_benign may live at top level or inside the first defense's metrics
+    first_m = next(iter(summary["defenses"].values())) if summary.get("defenses") else {}
+    n_inj = summary.get("n_injected", first_m.get("n_injected", "?"))
+    n_ben = summary.get("n_benign",   first_m.get("n_benign",   "?"))
+    print(f"  Cases       : {summary.get('total_samples', '?')} total "
+          f"({n_inj} injected | {n_ben} benign)")
     print_separator()
 
     headers = ["Defense", "ASR % [95% CI]", "Seen ASR % [CI]",
